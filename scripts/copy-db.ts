@@ -19,7 +19,11 @@ if (SOURCE_URL === TARGET_URL) throw new Error('SOURCE_URL and TARGET_URL are th
 const raw = { getTypeParser: () => (v: string) => v };   // every value stays the text Postgres sent
 const client = async (url: string, ca: string | undefined) => {
   const { max: _max, idleTimeoutMillis: _i, allowExitOnIdle: _a, ...cfg } = pgConfig(url, ca);
-  const c = new pg.Client({ ...cfg, types: raw as any }); await c.connect(); return c;
+  const c = new pg.Client({ ...cfg, types: raw as any });
+  // a server that drops an idle connection (Supabase restarting while it resumes a paused project) ends the run with a message;
+  // running the script again is safe: rows already there are skipped
+  c.on('error', e => { console.error(`\nconnection lost (${(e as any).code ?? e.message}): run the script again; copied rows are kept`); process.exit(2); });
+  await c.connect(); return c;
 };
 const src = await client(SOURCE_URL, process.env.SOURCE_CA);
 const ident = (s: string) => `"${s.replace(/"/g, '""')}"`;

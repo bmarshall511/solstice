@@ -2,7 +2,7 @@
 // requestAnimationFrame, and the form checks every rendered card and sheet goes through (no "undefined"/"NaN"/"null"/
 // "[object Object]" text, 44 px touch targets from style.css, no hard-coded colours in inline styles).
 // Nothing here talks to the network: an /api route without a fixture, or any other URL, is recorded and fails the test.
-import { vi, expect } from 'vitest';
+import { vi, expect, afterAll } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join, dirname } from 'node:path';
@@ -11,6 +11,21 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '../../..');   // not
 const read = p => readFileSync(join(ROOT, p), 'utf8');
 // booting the whole app takes a second or two, more when the full suite runs files in parallel
 vi.setConfig({ hookTimeout: 60_000, testTimeout: 30_000 });
+
+/* The booted app's timers (main.js's 1 s live loop, pollers, sheet focus) never stop on their own. One that fires after happy-dom
+ * has torn the page down throws "document is not defined", which Vitest reports as an error even when every test passed (it
+ * blocked `npm run deploy:prod` twice on 2026-12-01). bootApp records them; this file-level hook clears them before teardown. */
+const appTimers = { intervals: new Set(), timeouts: new Set() };
+function trackAppTimers() {
+  const si = globalThis.setInterval, st = globalThis.setTimeout;
+  vi.stubGlobal('setInterval', (fn, ms, ...a) => { const id = si(fn, ms, ...a); appTimers.intervals.add(id); return id; });
+  vi.stubGlobal('setTimeout', (fn, ms, ...a) => { const id = st((...x) => { appTimers.timeouts.delete(id); fn(...x); }, ms, ...a); appTimers.timeouts.add(id); return id; });
+}
+afterAll(() => {
+  for (const id of appTimers.intervals) clearInterval(id);
+  for (const id of appTimers.timeouts) clearTimeout(id);
+  appTimers.intervals.clear(); appTimers.timeouts.clear();
+});
 
 /** 2:30 PM Chicago on a Wednesday in October (CDT, UTC−5). */
 export const NOW = Date.parse('2026-10-07T14:30:00-05:00');
@@ -206,7 +221,7 @@ export function expectForm(root, label = '', { colours = true, targets = true } 
  */
 export async function bootApp(routes, external = {}, { wait = true } = {}) {
   vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
-  loadIndex(); stubBrowser();
+  loadIndex(); stubBrowser(); trackAppTimers();
   const f = router(routes, external);
   vi.stubGlobal('fetch', f);
   await import('../../../web/src/main.js');

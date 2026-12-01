@@ -1,6 +1,6 @@
 # Plan: move the database from Neon Free to Supabase Free
 
-Status: **approved by the owner on 2026-11-24.** Steps 1 and 2 are done. Step 3 waits for Neon's reset on Dec 1.
+Status: **done on 2026-12-01.** Production runs on Supabase Free. Neon is disconnected from the project but kept, untouched, as the rollback.
 
 ## Why
 
@@ -71,3 +71,20 @@ Neon keeps its copy untouched. To roll back, point `DATABASE_URL` at Neon again 
 1. Approve this plan, or change it.
 2. Approve adding Supabase through the Vercel Marketplace on its free plan. This creates a new account link, so it needs your yes.
 3. Optional: ask Neon for a one-time credit, which their pricing page offers when a Free project hits a limit. If they grant it, the app returns before Dec 1. I can draft the message for you to send.
+
+## Result (2026-12-01)
+
+- **Size:** Neon held 280 MB (energy 192 MB, battery history 55 MB). History grows about 45 MB a year, so the database reaches about 370 MB in two years and 500 MB in about five. Supabase measured 277 MB after the copy.
+- **Copy:** all 30 tables matched row for row (626,826 energy rows, 208,938 battery rows, 131,103 PVS readings). Content hashes matched for the Tesla and Nest tokens, all kv entries and settings, energy (all 13 kWh columns), battery, pool readings and the sequences. Both Autopilots stayed on Auto.
+- **Downtime:** maintenance from about 09:14 to 09:46 Central.
+- **Switch:** Neon's resource was disconnected from `solstice-energy` (`vercel integration resource disconnect`, which keeps the database). `DATABASE_URL` is now a sensitive variable holding Supabase's transaction pooler URL (port 6543), for production and preview. `DATABASE_CA` holds Supabase's root.
+- **Verified live:** `/api/auth/me` 200; the first 5-minute Nest cron finished `ok`; PVS readings and Nest events landed in Supabase.
+
+### Lessons
+- **Supabase pauses a free project after a week of low activity.** The new project paused in the middle of the copy, because it had seen almost no traffic since Nov 24. Resuming is free and keeps the data, but Postgres restarted twice while it resumed. The copy script is safe to run again; it now stops with a clear message when a connection drops. With Solstice's crons running around the clock, the project will not count as inactive again.
+- **Supabase sets `extra_float_digits = 0`.** `real` values then read with 6 significant digits (`67.225` instead of `67.22501`). The database now has `ALTER DATABASE postgres SET extra_float_digits = 1`, the Postgres default, so values read exactly as on Neon. A per-session `SET` would not work through the transaction pooler.
+- **The root certificate's fingerprint changed** between Nov 24 (`AD:62:1A:B5:…`) and Dec 1 (`80:70:25:AD:…:CA:FA`), with the same subject and dates. The Dec 1 file matched the root the server presents, and `DATABASE_CA` now holds it.
+
+### Rollback
+Reconnect the Neon resource `solstice-db` to the project (its variables come back), remove the hand-set `DATABASE_URL`, and redeploy. Neon's data stops at 2026-12-01 09:14 Central, and its free compute runs out again around the 17th of each month.
+
