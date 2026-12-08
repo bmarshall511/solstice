@@ -230,7 +230,27 @@ export function onceUntilOk<T>(fn: () => Promise<T>) {
   return () => (p ??= fn().catch(e => { p = null; throw e; }));
 }
 // a failed setup is not kept: the next request tries again instead of failing for the rest of the instance's life (October audit)
-const migrateOnce = onceUntilOk(async () => { for (const s of SCHEMA) await q(s); await oneTimeMigrations(); });
+/**
+ * Supabase serves every table in `public` through its Data API (PostgREST) to the `anon` and `authenticated` roles, and the anon
+ * key is public by design. Solstice never uses that API: it connects as the tables' owner, which bypasses row-level security. So
+ * every table gets RLS with no policies (those roles read and write nothing) and those roles lose their grants, on every cold
+ * start, so a table added later is covered too (2026-12-08: Supabase flagged rls_disabled_in_public and sensitive_columns_exposed;
+ * kv holds the Nest token, tesla_accounts the Tesla token). Hosts without those roles (Neon, PGlite) skip the REVOKE.
+ */
+export const LOCK_PUBLIC_API = `DO $$
+DECLARE r record; role text;
+BEGIN
+  FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND NOT rowsecurity LOOP
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', r.tablename);
+  END LOOP;
+  FOREACH role IN ARRAY ARRAY['anon', 'authenticated'] LOOP
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role) THEN
+      EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA public FROM %I', role);
+      EXECUTE format('REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM %I', role);
+    END IF;
+  END LOOP;
+END $$`;
+const migrateOnce = onceUntilOk(async () => { for (const s of SCHEMA) await q(s); await q(LOCK_PUBLIC_API); await oneTimeMigrations(); });
 export function migrate() { return migrateOnce(); }
 
 /** One-time data fixes, each guarded by a kv flag so it runs once per database. Row updates only: no table is dropped,
