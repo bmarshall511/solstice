@@ -240,6 +240,16 @@ export function onceUntilOk<T>(fn: () => Promise<T>) {
 export const LOCK_PUBLIC_API = `DO $$
 DECLARE r record; role text;
 BEGIN
+  -- Already locked (every cold start after the first): read the catalog and change nothing. A REVOKE with nothing to revoke still
+  -- rewrites each table's catalog row, so two instances starting at once failed with "tuple concurrently updated" (2026-12-08).
+  IF NOT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND NOT rowsecurity)
+     AND NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a
+                     WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'S')
+                       AND a.grantee IN (SELECT oid FROM pg_roles WHERE rolname IN ('anon', 'authenticated'))) THEN
+    RETURN;
+  END IF;
+  -- something to change: one instance at a time (released at the end of this statement's transaction)
+  PERFORM pg_advisory_xact_lock(hashtext('solstice:lock-public-api'));
   FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND NOT rowsecurity LOOP
     EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', r.tablename);
   END LOOP;
@@ -250,7 +260,12 @@ BEGIN
     END IF;
   END LOOP;
 END $$`;
-const migrateOnce = onceUntilOk(async () => { for (const s of SCHEMA) await q(s); await q(LOCK_PUBLIC_API); await oneTimeMigrations(); });
+/** The lock is defence in depth, not the schema: a failure is logged and retried on the next cold start, never a failed request. */
+export async function lockPublicApi() {
+  try { await q(LOCK_PUBLIC_API); }
+  catch (e) { console.warn('[solstice] locking the public API failed; retried on the next cold start:', (e as Error).message); }
+}
+const migrateOnce = onceUntilOk(async () => { for (const s of SCHEMA) await q(s); await lockPublicApi(); await oneTimeMigrations(); });
 export function migrate() { return migrateOnce(); }
 
 /** One-time data fixes, each guarded by a kv flag so it runs once per database. Row updates only: no table is dropped,

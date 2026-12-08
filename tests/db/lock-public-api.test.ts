@@ -1,7 +1,7 @@
 // Supabase's Data API (PostgREST) reaches every table in `public` as the `anon` and `authenticated` roles. migrate() turns on
 // row-level security for every table and revokes those roles' grants, so the API reads and writes nothing (2026-12-08).
 import { describe, it, expect, beforeAll } from 'vitest';
-import { q, migrate, LOCK_PUBLIC_API } from '../../server/src/db.js';
+import { q, migrate, LOCK_PUBLIC_API, lockPublicApi } from '../../server/src/db.js';
 
 beforeAll(async () => {
   await migrate();
@@ -39,5 +39,21 @@ describe('the public API is locked', () => {
   });
   it('is safe to run again', async () => {
     await expect(q(LOCK_PUBLIC_API)).resolves.toBeDefined();
+  });
+  it('writes nothing to the catalog once locked, so instances starting together cannot collide', async () => {
+    // a catalog row's xmin changes whenever it is rewritten; two cold starts that both rewrote these rows failed with
+    // "tuple concurrently updated" on 2026-12-08
+    const xmins = () => q(`SELECT c.relname, c.xmin::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname = 'public' AND c.relkind IN ('r', 'S') ORDER BY 1`);
+    const before = await xmins();
+    await q(LOCK_PUBLIC_API);
+    expect(await xmins()).toEqual(before);
+  });
+  it('still locks a sequence granted later, and lockPublicApi never throws', async () => {
+    await q(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO anon`);
+    await lockPublicApi();
+    const left = await q(`SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, aclexplode(c.relacl) a
+      WHERE n.nspname = 'public' AND a.grantee = (SELECT oid FROM pg_roles WHERE rolname = 'anon')`);
+    expect(left).toEqual([]);
   });
 });
